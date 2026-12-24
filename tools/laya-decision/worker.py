@@ -22,8 +22,12 @@ TOPICS = {"topic": {"type": "choice", "instructions": "这段转写主要讨论�
 
 def main():
     import contextlib
+    os.nice(10)
     # Libraries may print diagnostics; stdout is a strict JSONL protocol.
     with contextlib.redirect_stdout(sys.stderr):
+        import torch
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(1)
         import laya
         agent = laya.load("convaiinnovations/laya", subfolder="multilingual", device="cpu", revision="7b928d828b7b0e022f929d9bd2e44165aa270148")
     print(json.dumps({"ready": True, "model": "convaiinnovations/laya/multilingual", "runtime": laya.__version__}), flush=True)

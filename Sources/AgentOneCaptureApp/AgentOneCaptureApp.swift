@@ -6,9 +6,66 @@ import ServiceManagement
 import Speech
 import SwiftUI
 
+/// The review UI and discussion index use a separate connection from input capture.
+private actor CaptureLibrary {
+    struct Snapshot: Sendable {
+        let eventCount: Int
+        let events: [[String: String]]
+        let pending: Int
+        let audio: [[String: String]]
+        let discussions: [[String: String]]
+        let lastAgent: String
+    }
+    private let root: URL
+    private var database: MemoryDatabase?
+    private var conversations: ConversationMemory?
+
+    init(root: URL) { self.root = root }
+
+    private func connection() throws -> MemoryDatabase {
+        if let database { return database }
+        let opened = try MemoryDatabase(root: root)
+        database = opened
+        conversations = ConversationMemory(database: opened)
+        return opened
+    }
+
+    func refreshIndex() throws {
+        _ = try connection()
+        try conversations?.refresh()
+    }
+
+    func snapshot(query: String, voiceFilter: String) throws -> Snapshot {
+        let database = try connection()
+        let scenes = try conversations?.recent(query: query, limit: 100) ?? []
+        let decorated = try VoiceprintStore(database: database).decorate(scenes)
+        let discussions = decorated.filter { voiceFilter == "all" || $0["voice_presence"] == voiceFilter }
+        let eventCount = Int(try database.rows("SELECT COUNT(*) AS count FROM context_events WHERE hidden=0").first?["count"] ?? "") ?? 0
+        let events = try database.rows("SELECT * FROM context_events WHERE hidden=0 AND (?='' OR instr(lower(COALESCE(title,'')||text||COALESCE(application,'')||COALESCE(url,'')),lower(?))>0) ORDER BY started_ms DESC LIMIT 30", [query, query])
+        let pending = Int(try database.rows("SELECT COUNT(*) AS count FROM jobs WHERE state IN ('pending','leased')").first?["count"] ?? "") ?? 0
+        let audio = try database.rows("""
+            SELECT s.*,t.text,t.status AS transcript_status,a.payload_json,l.value AS local_label_json FROM segments s
+            LEFT JOIN transcripts t ON t.segment_id=s.id AND t.revision=(SELECT MAX(revision) FROM transcripts WHERE segment_id=s.id)
+            LEFT JOIN analyses a ON a.segment_id=s.id AND a.transcript_revision=t.revision AND a.revision=(SELECT MAX(revision) FROM analyses WHERE segment_id=s.id AND transcript_revision=t.revision)
+            LEFT JOIN meta l ON l.key='local_label:'||s.id||':'||t.revision
+            WHERE s.state IN ('sealed','incomplete') AND (?='' OR instr(lower(COALESCE(t.text,'')||COALESCE(a.payload_json,'')||COALESCE(s.place,'')),lower(?))>0)
+            ORDER BY s.started_ms DESC LIMIT 12
+            """, [query, query])
+        var agent = "尚未收到 Agent 连接"
+        if let raw = try database.rows("SELECT value FROM meta WHERE key='last_agent_connection'").first?["value"],
+           let data = raw.data(using: .utf8), let host = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let name = host["name"] as? String, let ms = host["connected_ms"] as? Double {
+            agent = "最近连接：" + name + " · " + Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened)
+        }
+        return Snapshot(eventCount: eventCount, events: events, pending: pending, audio: audio, discussions: discussions, lastAgent: agent)
+    }
+}
+
 @MainActor final class CaptureModel: ObservableObject {
     static let shared = CaptureModel()
-    @Published var expanded = ProcessInfo.processInfo.environment["AGENTONE_CAPTURE_DEMO"] == "1"
+    @Published var expanded = ProcessInfo.processInfo.environment["AGENTONE_CAPTURE_DEMO"] == "1" {
+        didSet { if expanded && !oldValue { refresh() } }
+    }
     @Published var pinned = false
     @Published var notchHeight: CGFloat = 0
     @Published var notchWidth: CGFloat = 0
@@ -63,7 +120,13 @@ import SwiftUI
     @Published var voiceprintStatus="未录入声纹"
     @Published var voiceprintEnrolling=false
     @Published var voiceFilter="all"
-    private var voiceTask:Task<Void,Never>?
+    private var maintenance: Task<Void, Never>?
+    private var indexing: Task<Void, Never>?
+    private var libraryRead: Task<Void, Never>?
+    private var libraryRefreshPending = false
+    private var importedLegacyOnDemand = false
+    private var savedASRStatus: String?
+    private let library: CaptureLibrary?
     private var desiredRecording = false
     private var sleeping = false
     private var locked = false
@@ -78,6 +141,7 @@ import SwiftUI
         let root = demo ? FileManager.default.temporaryDirectory.appendingPathComponent("agentone-island-demo-\(UUID().uuidString)") : MemoryDatabase.defaultRoot
         let db = try? MemoryDatabase(root: root)
         database = db
+        library = db.map { CaptureLibrary(root: $0.root) }
         service = db.map { AudioCaptureService(database: $0) }
         eventService = db.map { EventCaptureService(database: $0) }
         worker = db.map { LocalTranscriptionWorker(database: $0) }
@@ -121,13 +185,11 @@ import SwiftUI
                 guard let self else { return }
                 self.refresh()
                 do { try self.service?.heartbeat() } catch {self.hasError=true;self.message="采集控制状态暂不可用，请检查 Memory 存储"}
-                if let worker = self.worker {Task {await worker.runNext()}}
-                if let labeler=self.labeler {Task {await labeler.runNext {text in await self.laya.classifyTranscript(text)};self.labelStatus=labeler.status}}
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
         }
         let developmentWorker=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AgentOne/Laya/laya-worker.py")
-        if let workerURL=Bundle.main.url(forResource:"laya-worker",withExtension:"py") ?? (FileManager.default.fileExists(atPath:developmentWorker.path) ? developmentWorker:nil) {laya.start(workerURL:workerURL)}
+        if let workerURL=Bundle.main.url(forResource:"laya-worker",withExtension:"py") ?? (FileManager.default.fileExists(atPath:developmentWorker.path) ? developmentWorker:nil) {laya.configure(workerURL:workerURL)}
         else {decisionStatus="Laya 组件缺失，自动触发暂不可用"}
         metering=Task { [weak self] in
             while !Task.isCancelled {
@@ -143,35 +205,93 @@ import SwiftUI
                 if self.recording != saving {self.recording=saving}
                 if active,self.service?.automaticDecisions==false,let detail=self.service?.decisionStatus.snapshot.detail,self.decisionStatus != detail {self.decisionStatus=detail}
                 let level=self.recording ? self.service?.activity.level(source:"mixed") ?? 0:0
-                let levels=Array(self.audioLevels.suffix(4))+[level]
-                if self.audioLevels != levels {self.audioLevels=levels}
-                do {try await Task.sleep(for:.milliseconds(80))} catch {return}
-            }
-        }
-        decisions=Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else {return}
-                if let service=self.service,service.isRecording,(service.automaticDecisions || service.preserveAllAudio) {
-                    let token=service.sessionToken,evidence=service.activity.startEvidence()
-                    let soundState = !evidence.inputsReady ? "输入状态未知，没有可靠的声音证据" : evidence.sustainedSound ? "持续检测到明显声音，声音已稳定持续 3 秒" : evidence.quietSeconds<3 ? "仅有短促声音，没有持续活动":"环境安静，没有明显的连续声音"
-                    let state=["声音状态":soundState,"当前状态":service.decisionStatus.snapshot.saving ? "正在录音":"正在听候"]
-                    let decision=await self.laya.decide(state:state)
-                    guard !Task.isCancelled else {return}
-                    service.applyDecision(decision,session:token)
-                    self.decisionStatus=self.laya.status+" · "+service.decisionStatus.snapshot.detail
+                if level > 0 || self.audioLevels.contains(where: { $0 > 0 }) {
+                    let levels = Array(self.audioLevels.suffix(4)) + [level]
+                    if self.audioLevels != levels { self.audioLevels = levels }
                 }
-                do {try await Task.sleep(for:.seconds(2))} catch {return}
+                do { try await Task.sleep(for: .milliseconds(saving ? 100 : 400)) } catch { return }
             }
         }
-        voiceTask=Task { [weak self] in
+        decisions = Task { [weak self] in
+            var preservedSession: UUID?
+            var lastPreservedState: String?
+            var annotationCount = 0
+            var cachedAnnotation: RecordingDecision?
+            var nextAnnotationAttempt = Date.distantPast
             while !Task.isCancelled {
-                guard let self else {return}
-                await self.voiceprint?.runNext()
-                self.updateVoiceprintState();self.refresh()
-                do {try await Task.sleep(for:.seconds(5))} catch {return}
+                guard let self else { return }
+                if let service = self.service, service.isRecording, service.automaticDecisions || service.preserveAllAudio {
+                    let token = service.sessionToken
+                    let evidence = service.activity.startEvidence()
+                    let soundState = !evidence.inputsReady ? "输入状态未知，没有可靠的声音证据"
+                        : evidence.sustainedSound ? "持续检测到明显声音，声音已稳定持续 3 秒"
+                        : evidence.quietSeconds < 3 ? "仅有短促声音，没有持续活动" : "环境安静，没有明显的连续声音"
+                    let saving = service.decisionStatus.snapshot.saving
+                    let state = ["声音状态": soundState, "当前状态": saving ? "正在录音" : "正在听候"]
+                    if service.preserveAllAudio {
+                        if token != preservedSession || soundState != lastPreservedState {
+                            preservedSession = token
+                            lastPreservedState = soundState
+                            annotationCount = 0
+                            cachedAnnotation = nil
+                            nextAnnotationAttempt = .distantPast
+                        }
+                        if annotationCount < 2, Date() >= nextAnnotationAttempt {
+                            if evidence.inputsReady, evidence.sustainedSound || evidence.quietSeconds >= 3 {
+                                if cachedAnnotation == nil {
+                                    cachedAnnotation = await self.laya.decide(state: state)
+                                    if cachedAnnotation == nil { nextAnnotationAttempt = Date().addingTimeInterval(20) }
+                                }
+                            }
+                            guard !Task.isCancelled else { return }
+                            // Two observations still confirm the boundary. Identical classifier
+                            // input only needs one inference while this observed state holds.
+                            service.applyDecision(cachedAnnotation, session: token)
+                            if cachedAnnotation != nil || !evidence.inputsReady || (!evidence.sustainedSound && evidence.quietSeconds < 3) {
+                                annotationCount += 1
+                            }
+                        }
+                    } else {
+                        // Keep the intelligent gate's two independent model votes. Skip
+                        // inference where the native input guards already determine the outcome.
+                        let needsVote = evidence.inputsReady && (saving
+                            ? (!evidence.sustainedSound && evidence.quietSeconds >= 3 && evidence.quietSeconds < 15)
+                            : (evidence.sustainedSound && evidence.quietSeconds < 1))
+                        let decision = needsVote ? await self.laya.decide(state: state) : nil
+                        guard !Task.isCancelled else { return }
+                        service.applyDecision(decision, session: token)
+                    }
+                    let detail = self.laya.status + " · " + service.decisionStatus.snapshot.detail
+                    if self.decisionStatus != detail { self.decisionStatus = detail }
+                } else {
+                    preservedSession = nil
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
-        syncLegacyEvents()
+        maintenance = Task(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.worker?.runNext()
+                if let labeler = self.labeler {
+                    await labeler.runNext { await self.laya.classifyTranscript($0) }
+                    if self.labelStatus != labeler.status { self.labelStatus = labeler.status }
+                }
+                await self.voiceprint?.runNext()
+                self.updateVoiceprintState()
+                // Let CPU and system speech services settle between background jobs,
+                // especially when opening a library with a transcription backlog.
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            }
+        }
+        indexing = Task(priority: .utility) { [library] in
+            while !Task.isCancelled {
+                // A concurrent recorder commit may invalidate the WAL snapshot.
+                // The next pass will retry without dropping any changes.
+                try? await library?.refreshIndex()
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+        }
         if localASR && SFSpeechRecognizer.authorizationStatus() == .notDetermined {enableASR()}
         if autoResume { setAutoResume(true) }
         switch AutomaticCapturePolicy.startup(enabled: automaticRecording,
@@ -249,7 +369,7 @@ import SwiftUI
     }
 
     func prepareForExit() async {
-        voiceTask?.cancel();voiceprint?.cancelEnrollment()
+        maintenance?.cancel(); indexing?.cancel(); libraryRead?.cancel(); voiceprint?.cancelEnrollment()
         polling?.cancel();metering?.cancel();decisions?.cancel();laya.stop()
         if service?.isIndependentRecorder==true {eventService?.stop();locationService.stop();try? service?.heartbeat()}
         else {
@@ -406,43 +526,67 @@ import SwiftUI
     func refresh() {
         guard let database, !demo else { return }
         updateMetadata()
-        systemReceiving = listening && (service?.activity.hasSamples(source: "system_audio") ?? false)
-        microphoneReceiving = listening && (service?.activity.hasSamples(source: "microphone") ?? false)
-        let warning=desiredRecording && !suspended ? service?.microphoneWarning ?? "":""
+        let systemInput = listening && (service?.activity.hasSamples(source: "system_audio") ?? false)
+        let micInput = listening && (service?.activity.hasSamples(source: "microphone") ?? false)
+        if systemReceiving != systemInput { systemReceiving = systemInput }
+        if microphoneReceiving != micInput { microphoneReceiving = micInput }
+        let warning = desiredRecording && !suspended ? service?.microphoneWarning ?? "" : ""
         if inputWarning != warning {
-            inputWarning=warning
-            if !warning.isEmpty,!busy {expanded=true;pinned=true}
+            inputWarning = warning
+            if !warning.isEmpty, !busy { expanded = true; pinned = true }
         }
-        if hasError,message.hasPrefix("自动记录尚未开始："),service?.isRecording==true,warning.isEmpty {hasError=false;message="后台采集已恢复，系统声音与 Mac 内置麦克风持续保存"}
-        systemHasSound = listening && (service?.activity.hasSound(source: "system_audio") ?? false)
-        microphoneHasSound = listening && (service?.activity.hasSound(source: "microphone") ?? false)
-        do {
-            try database.execute("INSERT INTO meta VALUES ('local_asr_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[worker?.status ?? "本机转写不可用"])
-            if let raw=try database.rows("SELECT value FROM meta WHERE key='last_agent_connection'").first?["value"],let data=raw.data(using:.utf8),let host=try JSONSerialization.jsonObject(with:data) as? [String:Any],let name=host["name"] as? String,let ms=host["connected_ms"] as? Double {
-                lastAgentConnection="最近连接："+name+" · "+Date(timeIntervalSince1970:ms/1000).formatted(date:.abbreviated,time:.shortened)
-            }
-            eventCaptureStatus=eventService?.status ?? "事件服务不可用"
-            eventCount=Int(try database.rows("SELECT COUNT(*) AS count FROM context_events WHERE hidden=0").first?["count"] ?? "0") ?? 0
-            eventRows=try database.rows("SELECT * FROM context_events WHERE hidden=0 AND (?='' OR instr(lower(COALESCE(title,'')||text||COALESCE(application,'')||COALESCE(url,'')),lower(?))>0) ORDER BY started_ms DESC LIMIT 30",[query,query])
-            pending = Int(try database.rows("SELECT COUNT(*) AS count FROM jobs WHERE state IN ('pending','leased')").first?["count"] ?? "0") ?? 0
-            let sql = """
-            SELECT s.*,t.text,t.status AS transcript_status,a.payload_json,l.value AS local_label_json FROM segments s
-            LEFT JOIN transcripts t ON t.segment_id=s.id AND t.revision=(SELECT MAX(revision) FROM transcripts WHERE segment_id=s.id)
-            LEFT JOIN analyses a ON a.segment_id=s.id AND a.transcript_revision=t.revision AND a.revision=(SELECT MAX(revision) FROM analyses WHERE segment_id=s.id AND transcript_revision=t.revision)
-            LEFT JOIN meta l ON l.key='local_label:'||s.id||':'||t.revision
-            WHERE s.state IN ('sealed','incomplete') AND (?='' OR instr(lower(COALESCE(t.text,'')||COALESCE(a.payload_json,'')||COALESCE(s.place,'')),lower(?))>0)
-            ORDER BY s.started_ms DESC LIMIT 12
-            """
-            rows = try database.rows(sql,[query,query])
-            try conversations?.refresh()
-            let scenes = try conversations?.recent(query:query,limit:100) ?? []
-            conversationRows = try VoiceprintStore(database:database).decorate(scenes).filter {voiceFilter=="all" || $0["voice_presence"]==voiceFilter}
-
-            asrStatus = worker?.status ?? "转写服务不可用"
-        } catch { message = "Memory 读取失败，请检查目录权限" }
+        if hasError, message.hasPrefix("自动记录尚未开始："), service?.isRecording == true, warning.isEmpty {
+            hasError = false
+            message = "后台采集已恢复，系统声音与 Mac 内置麦克风持续保存"
+        }
+        let systemSound = listening && (service?.activity.hasSound(source: "system_audio") ?? false)
+        let micSound = listening && (service?.activity.hasSound(source: "microphone") ?? false)
+        if systemHasSound != systemSound { systemHasSound = systemSound }
+        if microphoneHasSound != micSound { microphoneHasSound = micSound }
+        let captureStatus = eventService?.status ?? "事件服务不可用"
+        if eventCaptureStatus != captureStatus { eventCaptureStatus = captureStatus }
+        let status = worker?.status ?? "本机转写不可用"
+        if asrStatus != status { asrStatus = status }
+        if savedASRStatus != status {
+            do {
+                try database.execute("INSERT INTO meta VALUES ('local_asr_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value", [status])
+                savedASRStatus = status
+            } catch { message = "转写状态保存失败" }
+        }
+        refreshLibrary()
     }
 
-    func updateVoiceprintState() {voiceprintStatus=voiceprint?.status ?? "声纹服务不可用";voiceprintEnrolling=voiceprint?.enrolling ?? false}
+    private func refreshLibrary() {
+        guard expanded, let library else { return }
+        if !importedLegacyOnDemand { importedLegacyOnDemand = true; syncLegacyEvents() }
+        guard libraryRead == nil else { libraryRefreshPending = true; return }
+        let query = query, filter = voiceFilter
+        libraryRead = Task { [weak self] in
+            let snapshot = try? await library.snapshot(query: query, voiceFilter: filter)
+            guard let self else { return }
+            self.libraryRead = nil
+            guard !Task.isCancelled else { return }
+            if self.expanded, self.query == query, self.voiceFilter == filter, let snapshot {
+                if self.eventCount != snapshot.eventCount { self.eventCount = snapshot.eventCount }
+                if self.eventRows != snapshot.events { self.eventRows = snapshot.events }
+                if self.pending != snapshot.pending { self.pending = snapshot.pending }
+                if self.rows != snapshot.audio { self.rows = snapshot.audio }
+                if self.conversationRows != snapshot.discussions { self.conversationRows = snapshot.discussions }
+                if self.lastAgentConnection != snapshot.lastAgent { self.lastAgentConnection = snapshot.lastAgent }
+            }
+            if self.libraryRefreshPending {
+                self.libraryRefreshPending = false
+                self.refreshLibrary()
+            }
+        }
+    }
+
+    func updateVoiceprintState() {
+        let status = voiceprint?.status ?? "声纹服务不可用"
+        let enrolling = voiceprint?.enrolling ?? false
+        if voiceprintStatus != status { voiceprintStatus = status }
+        if voiceprintEnrolling != enrolling { voiceprintEnrolling = enrolling }
+    }
     func installVoiceprint() {Task {await voiceprint?.install();updateVoiceprintState()}}
     func recordVoiceprint() {Task {await voiceprint?.startEnrollment();updateVoiceprintState()}}
     func finishVoiceprint() {Task {await voiceprint?.finishEnrollment();updateVoiceprintState();refresh()}}

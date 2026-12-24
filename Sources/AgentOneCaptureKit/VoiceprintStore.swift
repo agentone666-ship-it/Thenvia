@@ -5,16 +5,31 @@ public final class VoiceprintStore: @unchecked Sendable {
     public init(database:MemoryDatabase) {self.database=database}
     public var profileID:String? {try? database.rows("SELECT value FROM meta WHERE key='voiceprint_profile'").first?["value"]}
     public func decorate(_ rows:[[String:String]]) throws -> [[String:String]] {
-        try rows.map { row in
-            var r=row;guard let id=row["id"] else {return row}
-            let matches=try database.rows("""
-              SELECT v.status FROM conversation_segments m JOIN segments s ON s.id=m.segment_id
+        let ids = rows.compactMap { $0["id"] }
+        guard !ids.isEmpty else { return rows }
+        let marks = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let profile = profileID
+        let matches = try profile.map { profile in
+            try database.rows("""
+              SELECT m.conversation_id, COALESCE(v.status,'pending') AS status
+              FROM conversation_segments m JOIN segments s ON s.id=m.segment_id
               LEFT JOIN voice_matches v ON v.segment_id=s.id AND v.source_hash=s.sha256 AND v.profile_id=?
-              WHERE m.conversation_id=? AND s.state='sealed'
-              """,[profileID ?? "",id])
-            r["voice_presence"]=Self.presence(profile:profileID != nil,statuses:matches.map {$0["status"] ?? "pending"},missing:(Int(row["missing_ms"] ?? "") ?? 0)>0)
-            r["retention_choice"]=try database.rows("SELECT choice FROM conversation_choices WHERE conversation_id=?",[id]).first?["choice"] ?? "undecided"
-            return r
+              WHERE m.conversation_id IN (\(marks)) AND s.state='sealed'
+              """, [profile] + ids)
+        } ?? []
+        let statuses = Dictionary(grouping: matches, by: { $0["conversation_id"] ?? "" })
+        let choices = try database.rows("SELECT conversation_id,choice FROM conversation_choices WHERE conversation_id IN (\(marks))", ids)
+        let choicesByID = Dictionary(uniqueKeysWithValues: choices.compactMap { row in
+            row["conversation_id"].map { ($0, row["choice"] ?? "undecided") }
+        })
+        return rows.map { row in
+            guard let id = row["id"] else { return row }
+            var result = row
+            result["voice_presence"] = Self.presence(profile: profile != nil,
+                statuses: statuses[id]?.compactMap { $0["status"] } ?? [],
+                missing: (Int(row["missing_ms"] ?? "") ?? 0) > 0)
+            result["retention_choice"] = choicesByID[id] ?? "undecided"
+            return result
         }
     }
     public static func presence(profile:Bool,statuses:[String],missing:Bool) -> String {

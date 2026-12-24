@@ -98,40 +98,48 @@ public final class MixedAudioWriter: @unchecked Sendable {
         lateFrames[source,default:0] += max(0,min(end,cursor ?? 0)-max(0,start))
         guard first<end else {return}
         let bit:UInt8=source=="system_audio" ? 1:2
-        let list=UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-        func value(_ frame:Int,_ channel:Int) throws -> Double {
-            let lane=buffer.format.isInterleaved ? 0:channel
-            let index=buffer.format.isInterleaved ? frame*channels+channel:frame
-            guard lane<list.count,let data=list[lane].mData else {throw CaptureFailure.message("混音输入数据缺失")}
-            let sample:Double
-            switch buffer.format.commonFormat {
-            case .pcmFormatFloat32:sample=Double(data.assumingMemoryBound(to:Float.self)[index])
-            case .pcmFormatFloat64:sample=data.assumingMemoryBound(to:Double.self)[index]
-            case .pcmFormatInt16:sample=Double(data.assumingMemoryBound(to:Int16.self)[index])/32768
-            case .pcmFormatInt32:sample=Double(data.assumingMemoryBound(to:Int32.self)[index])/2147483648
-            default:throw CaptureFailure.message("混音暂不支持此 PCM 格式")
+        let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let interleaved = buffer.format.isInterleaved
+        let format = buffer.format.commonFormat
+        let lanes = interleaved ? 1 : channels
+        guard list.count >= lanes else { throw CaptureFailure.message("混音输入数据缺失") }
+        let pointers = (0..<lanes).compactMap { list[$0].mData }
+        guard pointers.count == lanes else { throw CaptureFailure.message("混音输入数据缺失") }
+        guard [.pcmFormatFloat32, .pcmFormatFloat64, .pcmFormatInt16, .pcmFormatInt32].contains(format) else {
+            throw CaptureFailure.message("混音暂不支持此 PCM 格式")
+        }
+        func value(_ frame: Int, _ channel: Int) -> Double {
+            let data = pointers[interleaved ? 0 : channel]
+            let index = interleaved ? frame * channels + channel : frame
+            let sample: Double
+            switch format {
+            case .pcmFormatFloat32: sample = Double(data.assumingMemoryBound(to: Float.self)[index])
+            case .pcmFormatFloat64: sample = data.assumingMemoryBound(to: Double.self)[index]
+            case .pcmFormatInt16: sample = Double(data.assumingMemoryBound(to: Int16.self)[index]) / 32768
+            case .pcmFormatInt32: sample = Double(data.assumingMemoryBound(to: Int32.self)[index]) / 2147483648
+            default: return 0
             }
-            return sample.isFinite ? min(1,max(-1,sample)):0
+            return sample.isFinite ? min(1, max(-1, sample)) : 0
         }
         var index=first
         while index<end {
             let key=index/Int64(Self.blockFrames),offset=Int(index%Int64(Self.blockFrames))
             let count=min(Int(end-index),Self.blockFrames-offset)
-            var block=blocks[key] ?? Block()
+            var block = blocks.removeValue(forKey: key) ?? Block()
             for n in 0..<count {
                 let position=max(0,(Double(index+Int64(n))/Self.sampleRate-(pts-host))*rate)
                 let left=min(frames-1,Int(position)),right=min(frames-1,left+1),fraction=min(1,position-Double(left))
-                func resampled(_ channel:Int) throws -> Float {
-                    let a=try value(left,channel),b=try value(right,channel)
+                func resampled(_ channel:Int) -> Float {
+                    let a=value(left,channel),b=value(right,channel)
                     return Float(a+(b-a)*fraction)
                 }
                 if bit==1 {
                     // Keep system left/right spatial content; both final channels also receive microphone.
-                    block.system[(offset+n)*2]=try resampled(0)
-                    block.system[(offset+n)*2+1]=try resampled(channels>1 ? 1:0)
+                    block.system[(offset+n)*2]=resampled(0)
+                    block.system[(offset+n)*2+1]=resampled(channels>1 ? 1:0)
                 } else {
                     var mono:Float=0
-                    for channel in 0..<channels {mono += try resampled(channel)}
+                    for channel in 0..<channels {mono += resampled(channel)}
                     block.microphone[offset+n]=mono/Float(channels)
                 }
                 block.presence[offset+n] |= bit
@@ -166,18 +174,48 @@ public final class MixedAudioWriter: @unchecked Sendable {
             let count=min(4800,Int(end-position))
             guard let buffer=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(count)) else {throw CaptureFailure.message("无法分配混音缓冲")}
             buffer.frameLength=AVAudioFrameCount(count)
-            for n in 0..<count {
-                let frame=position+Int64(n),key=frame/Int64(Self.blockFrames),offset=Int(frame%Int64(Self.blockFrames))
-                let block=blocks[key]
-                buffer.floatChannelData![0][n]=0.5*(block?.system[offset*2] ?? 0)+0.5*(block?.microphone[offset] ?? 0)
-                buffer.floatChannelData![1][n]=0.5*(block?.system[offset*2+1] ?? 0)+0.5*(block?.microphone[offset] ?? 0)
-                let mask=block?.presence[offset] ?? 0
-                for (source,bit) in [("system_audio",UInt8(1)),("microphone",UInt8(2))] {
-                    if mask&bit==0 {unavailableFrames[source,default:0] += 1;if missingStarts[source]==nil {missingStarts[source]=frame}}
-                    else if let missing=missingStarts.removeValue(forKey:source) {try gap(source:source,start:missing,end:frame)}
+            guard let samples = buffer.floatChannelData else { throw CaptureFailure.message("混音输出数据缺失") }
+            let left = samples[0], right = samples[1]
+            var missingSystem = missingStarts["system_audio"]
+            var missingMic = missingStarts["microphone"]
+            var systemFrames: Int64 = 0, micFrames: Int64 = 0
+            var outputOffset = 0
+            while outputOffset < count {
+                let frame = position + Int64(outputOffset)
+                let key = frame / Int64(Self.blockFrames)
+                let offset = Int(frame % Int64(Self.blockFrames))
+                let length = min(count - outputOffset, Self.blockFrames - offset)
+                let block = blocks[key]
+                for n in 0..<length {
+                    let lane = offset + n
+                    let destination = outputOffset + n
+                    let microphone = 0.5 * (block?.microphone[lane] ?? 0)
+                    left[destination] = 0.5 * (block?.system[lane * 2] ?? 0) + microphone
+                    right[destination] = 0.5 * (block?.system[lane * 2 + 1] ?? 0) + microphone
+                    let mask = block?.presence[lane] ?? 0
+                    let currentFrame = frame + Int64(n)
+                    if mask & 1 == 0 {
+                        systemFrames += 1
+                        if missingSystem == nil { missingSystem = currentFrame }
+                    } else if let start = missingSystem {
+                        try gap(source: "system_audio", start: start, end: currentFrame)
+                        missingSystem = nil
+                    }
+                    if mask & 2 == 0 {
+                        micFrames += 1
+                        if missingMic == nil { missingMic = currentFrame }
+                    } else if let start = missingMic {
+                        try gap(source: "microphone", start: start, end: currentFrame)
+                        missingMic = nil
+                    }
                 }
-                if offset==Self.blockFrames-1 {blocks.removeValue(forKey:key)}
+                if offset + length == Self.blockFrames { blocks.removeValue(forKey: key) }
+                outputOffset += length
             }
+            missingStarts["system_audio"] = missingSystem
+            missingStarts["microphone"] = missingMic
+            if systemFrames > 0 { unavailableFrames["system_audio", default: 0] += systemFrames }
+            if micFrames > 0 { unavailableFrames["microphone", default: 0] += micFrames }
             onActivity(AudioActivityReading.measure(buffer))
             let pts=host+Double(position)/Self.sampleRate
             if let gate {try gate.consume(buffer,pts:pts)} else {try writer.append(buffer,presentationSeconds:pts)}

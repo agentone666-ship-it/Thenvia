@@ -22,6 +22,27 @@ private final class DiscussionFixture {
     }
 }
 struct ConversationMemoryTests {
+    @Test func idleIndexIgnoresHeartbeatsButClosesAndReadsChangesFromAnotherConnection() throws {
+        let fixture = try DiscussionFixture()
+        try fixture.add("discussion", second: 0, speechTo: 30)
+        let background = ConversationMemory(database: try MemoryDatabase(root: fixture.root))
+        try background.refresh(now: fixture.base + 60_000)
+        #expect(try background.recent().first?["state"] == "open")
+        let sourceVersion = try fixture.db.rows("SELECT version FROM conversation_input_version")
+        try fixture.db.setCaptureState("recording")
+        #expect(try fixture.db.rows("SELECT version FROM conversation_input_version") == sourceVersion)
+        try background.refresh(now: fixture.base + 209_999)
+        #expect(try background.recent().first?["state"] == "open")
+        try background.refresh(now: fixture.base + 210_000)
+        #expect(try background.recent().first?["state"] == "ended")
+        try fixture.transcript("discussion", text: "重新转写后得到的完整内容", revision: 2)
+        try background.refresh(now: fixture.base + 210_001)
+        #expect(try background.recent().first?["transcript_text"]?.contains("重新转写") == true)
+        try fixture.db.execute("UPDATE segments SET state='deleted' WHERE id='discussion'")
+        try background.refresh(now: fixture.base + 210_002)
+        #expect(try background.recent().isEmpty)
+    }
+
     @Test func searchMatchesChineseAcrossASRWordSpaces() throws {
         let f=try DiscussionFixture();try f.add("spaced",second:0,text:"每个人 都有 自己的 数字 员工")
         try f.store.refresh(now:f.base+500_000,force:true)

@@ -47,11 +47,13 @@ public final class MemoryDatabase: @unchecked Sendable {
         guard let schema = Self.resource("schema") else {
             throw CaptureFailure.message("缺少 Memory schema")
         }
-        try executeScript(String(contentsOf: schema, encoding: .utf8))
+        let schemaSQL = try String(contentsOf: schema, encoding: .utf8)
+        try executeScript(schemaSQL)
         if try rows("SELECT value FROM meta WHERE key='schema_version'").first?["value"] == "1" {
             guard let migration=Self.resource("migrate-v2") else {throw CaptureFailure.message("缺少混音数据升级脚本")}
             do {try executeScript(String(contentsOf:migration,encoding:.utf8))}
             catch {try? executeScript("ROLLBACK");try? executeScript("PRAGMA foreign_keys=ON");throw error}
+            try executeScript(schemaSQL) // Recreate triggers on the migrated segments table.
             guard try rows("PRAGMA foreign_key_check").isEmpty else {throw CaptureFailure.message("混音数据升级关系校验失败")}
         }
         guard try rows("SELECT value FROM meta WHERE key='schema_version'").first?["value"] == "2" else {
@@ -80,6 +82,12 @@ public final class MemoryDatabase: @unchecked Sendable {
     }
 
     public func rows(_ sql: String, _ values: [String?] = []) throws -> [[String: String]] {
+        var result: [[String: String]] = []
+        try forEachRow(sql, values) { result.append($0) }
+        return result
+    }
+
+    func forEachRow(_ sql: String, _ values: [String?] = [], _ body: ([String: String]) -> Void) throws {
         lock.lock(); defer { lock.unlock() }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw CaptureFailure.message("Memory 查询无效") }
@@ -88,7 +96,6 @@ public final class MemoryDatabase: @unchecked Sendable {
             if let value { sqlite3_bind_text(stmt, Int32(index + 1), value, -1, transient) }
             else { sqlite3_bind_null(stmt, Int32(index + 1)) }
         }
-        var result: [[String: String]] = []
         while true {
             let status = sqlite3_step(stmt)
             if status == SQLITE_DONE { break }
@@ -99,14 +106,13 @@ public final class MemoryDatabase: @unchecked Sendable {
                     row[String(cString: sqlite3_column_name(stmt, index))] = String(cString: value)
                 }
             }
-            result.append(row)
+            body(row)
         }
-        return result
     }
 
-    public func transaction<T>(_ body: () throws -> T) throws -> T {
+    public func transaction<T>(immediate: Bool = true, _ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
-        try executeScript("BEGIN IMMEDIATE")
+        try executeScript(immediate ? "BEGIN IMMEDIATE" : "BEGIN")
         do { let result = try body(); try executeScript("COMMIT"); return result }
         catch { try? executeScript("ROLLBACK"); throw error }
     }
