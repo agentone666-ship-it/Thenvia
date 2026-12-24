@@ -187,3 +187,79 @@ WHEN OLD.key='voiceprint_profile'
 BEGIN
   UPDATE conversation_input_version SET version=version+1 WHERE singleton=1;
 END;
+
+CREATE INDEX IF NOT EXISTS conversation_members_by_segment ON conversation_segments(segment_id,conversation_id);
+
+-- Coalesce changes to the same recording until the discussion index commits.
+CREATE TABLE IF NOT EXISTS conversation_dirty_segments (
+  segment_id TEXT PRIMARY KEY
+);
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_segments_insert
+AFTER INSERT ON segments
+WHEN NEW.state='sealed'
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (NEW.id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_segments_update
+AFTER UPDATE OF state,started_ms,ended_ms,sha256 ON segments
+WHEN OLD.state='sealed' OR NEW.state='sealed'
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (NEW.id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_segments_delete
+AFTER DELETE ON segments
+WHEN OLD.state='sealed'
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_transcripts_insert
+AFTER INSERT ON transcripts
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (NEW.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_transcripts_update
+AFTER UPDATE ON transcripts
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+  INSERT INTO conversation_dirty_segments VALUES (NEW.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_transcripts_delete
+AFTER DELETE ON transcripts
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_jobs_insert
+AFTER INSERT ON jobs
+WHEN NEW.stage='transcribe' AND NEW.state IN ('pending','leased')
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (NEW.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_jobs_update
+AFTER UPDATE OF state,input_revision,stage,segment_id ON jobs
+WHEN (OLD.stage='transcribe' AND OLD.state IN ('pending','leased')) <> (NEW.stage='transcribe' AND NEW.state IN ('pending','leased')) OR (NEW.stage='transcribe' AND NEW.state IN ('pending','leased') AND (OLD.input_revision<>NEW.input_revision OR OLD.segment_id<>NEW.segment_id))
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+  INSERT INTO conversation_dirty_segments VALUES (NEW.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_jobs_delete
+AFTER DELETE ON jobs
+WHEN OLD.stage='transcribe' AND OLD.state IN ('pending','leased')
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_voice_matches_insert
+AFTER INSERT ON voice_matches
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (NEW.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_voice_matches_update
+AFTER UPDATE ON voice_matches
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+  INSERT INTO conversation_dirty_segments VALUES (NEW.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_dirty_voice_matches_delete
+AFTER DELETE ON voice_matches
+BEGIN
+  INSERT INTO conversation_dirty_segments VALUES (OLD.segment_id) ON CONFLICT(segment_id) DO NOTHING;
+END;

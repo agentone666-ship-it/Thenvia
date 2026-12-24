@@ -136,6 +136,7 @@ private actor CaptureLibrary {
     private var metering:Task<Void,Never>?
     private var decisions:Task<Void,Never>?
     private let laya=LayaDecisionClient()
+    private var lastCaptureActivity = ContinuousClock.now
 
     private init() {
         let root = demo ? FileManager.default.temporaryDirectory.appendingPathComponent("agentone-island-demo-\(UUID().uuidString)") : MemoryDatabase.defaultRoot
@@ -213,58 +214,22 @@ private actor CaptureLibrary {
             }
         }
         decisions = Task { [weak self] in
-            var preservedSession: UUID?
-            var lastPreservedState: String?
-            var annotationCount = 0
-            var cachedAnnotation: RecordingDecision?
-            var nextAnnotationAttempt = Date.distantPast
             while !Task.isCancelled {
                 guard let self else { return }
-                if let service = self.service, service.isRecording, service.automaticDecisions || service.preserveAllAudio {
+                if let service = self.service, service.isRecording, service.automaticDecisions {
                     let token = service.sessionToken
                     let evidence = service.activity.startEvidence()
-                    let soundState = !evidence.inputsReady ? "输入状态未知，没有可靠的声音证据"
-                        : evidence.sustainedSound ? "持续检测到明显声音，声音已稳定持续 3 秒"
-                        : evidence.quietSeconds < 3 ? "仅有短促声音，没有持续活动" : "环境安静，没有明显的连续声音"
                     let saving = service.decisionStatus.snapshot.saving
+                    let needsVote = evidence.inputsReady && (saving
+                        ? (!evidence.sustainedSound && evidence.quietSeconds >= 3 && evidence.quietSeconds < 15)
+                        : (evidence.sustainedSound && evidence.quietSeconds < 1))
+                    let soundState = evidence.sustainedSound ? "持续检测到明显声音，声音已稳定持续 3 秒" : "环境安静，没有明显的连续声音"
                     let state = ["声音状态": soundState, "当前状态": saving ? "正在录音" : "正在听候"]
-                    if service.preserveAllAudio {
-                        if token != preservedSession || soundState != lastPreservedState {
-                            preservedSession = token
-                            lastPreservedState = soundState
-                            annotationCount = 0
-                            cachedAnnotation = nil
-                            nextAnnotationAttempt = .distantPast
-                        }
-                        if annotationCount < 2, Date() >= nextAnnotationAttempt {
-                            if evidence.inputsReady, evidence.sustainedSound || evidence.quietSeconds >= 3 {
-                                if cachedAnnotation == nil {
-                                    cachedAnnotation = await self.laya.decide(state: state)
-                                    if cachedAnnotation == nil { nextAnnotationAttempt = Date().addingTimeInterval(20) }
-                                }
-                            }
-                            guard !Task.isCancelled else { return }
-                            // Two observations still confirm the boundary. Identical classifier
-                            // input only needs one inference while this observed state holds.
-                            service.applyDecision(cachedAnnotation, session: token)
-                            if cachedAnnotation != nil || !evidence.inputsReady || (!evidence.sustainedSound && evidence.quietSeconds < 3) {
-                                annotationCount += 1
-                            }
-                        }
-                    } else {
-                        // Keep the intelligent gate's two independent model votes. Skip
-                        // inference where the native input guards already determine the outcome.
-                        let needsVote = evidence.inputsReady && (saving
-                            ? (!evidence.sustainedSound && evidence.quietSeconds >= 3 && evidence.quietSeconds < 15)
-                            : (evidence.sustainedSound && evidence.quietSeconds < 1))
-                        let decision = needsVote ? await self.laya.decide(state: state) : nil
-                        guard !Task.isCancelled else { return }
-                        service.applyDecision(decision, session: token)
-                    }
+                    let decision = needsVote ? await self.laya.decide(state: state) : nil
+                    guard !Task.isCancelled else { return }
+                    service.applyDecision(decision, session: token)
                     let detail = self.laya.status + " · " + service.decisionStatus.snapshot.detail
                     if self.decisionStatus != detail { self.decisionStatus = detail }
-                } else {
-                    preservedSession = nil
                 }
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
@@ -273,14 +238,16 @@ private actor CaptureLibrary {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.worker?.runNext()
+                if self.desiredRecording || self.service?.isRecording == true { self.lastCaptureActivity = .now }
                 if let labeler = self.labeler {
-                    await labeler.runNext { await self.laya.classifyTranscript($0) }
+                    await labeler.runNext(mayClassify: {
+                        !self.desiredRecording && self.service?.isRecording != true
+                            && self.lastCaptureActivity.duration(to: .now) >= .seconds(60)
+                    }, classify: { await self.laya.classifyTranscript($0) })
                     if self.labelStatus != labeler.status { self.labelStatus = labeler.status }
                 }
                 await self.voiceprint?.runNext()
                 self.updateVoiceprintState()
-                // Let CPU and system speech services settle between background jobs,
-                // especially when opening a library with a transcription backlog.
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
             }
         }
@@ -328,6 +295,10 @@ private actor CaptureLibrary {
 
     private func start(prompts: Bool) async {
         guard !busy, !suspended, let service else { return }
+        lastCaptureActivity = .now
+        if !service.isRecording || service.preserveAllAudio != (automaticRecording && captureMode == "preserve") {
+            laya.stop()
+        }
         busy = true; defer { busy = false }
         if automaticLocation {locationService.start(requestPermission:false)}
         updateMetadata()
@@ -346,7 +317,7 @@ private actor CaptureLibrary {
             hasError = false
             UserDefaults.standard.set(true, forKey: "vNext.captureConsent")
             UserDefaults.standard.set(true, forKey: "vNext.captureDesired")
-            message = automaticRecording ? (captureMode=="preserve" ? "持续保全系统声音与麦克风；模型分段/标记不会停止保存":"先听候，持续声音和模型稳定确认后才录音；不确定时不自动开启") : "系统音与麦克风合并保存 · 原音访问需单独开启"
+            message = automaticRecording ? (captureMode=="preserve" ? "持续保全系统声音与麦克风 · 按声音活动分段":"先听候，持续声音和模型稳定确认后才录音；不确定时不自动开启") : "系统音与麦克风合并保存 · 原音访问需单独开启"
         } catch {
             hasError = true
             if !automaticRecording { desiredRecording = false; UserDefaults.standard.set(false,forKey: "vNext.captureDesired") }

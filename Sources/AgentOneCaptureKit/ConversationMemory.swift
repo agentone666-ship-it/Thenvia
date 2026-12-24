@@ -4,30 +4,50 @@ import CryptoKit
 /// A discussion is a logical, source-backed interval, independent of AAC rotation.
 public final class ConversationMemory: @unchecked Sendable {
     public static let pauseMilliseconds: Int64 = 180_000
+    private static let hex = Array("0123456789abcdef".utf8)
     private let database: MemoryDatabase
     private var lastVersion: String?
     private var nextClose: Int64?
+    private var cachedChunks: [String: Chunk] = [:]
+    private var cachedProfile: String?
+    private var indexedToken: String?
     public init(database: MemoryDatabase) { self.database = database }
 
     public func refresh(now: Int64 = Int64(Date().timeIntervalSince1970 * 1000), force: Bool = false) throws {
-        let version = try database.rows("SELECT version FROM conversation_input_version WHERE singleton=1").first?["version"]
-        guard force || version != lastVersion || (nextClose.map { now >= $0 } ?? false) else { return }
-        var nextDeadline: Int64?
-        // On a dedicated WAL connection, reads leave the writer free to seal audio.
-        // If a concurrent input commit invalidates the snapshot before our write,
-        // SQLite rolls back this pass and the next maintenance pass retries.
+        var applied: (chunks: [String: Chunk], profile: String?, token: String?, version: String?, deadline: Int64?)?
+        // Use a single WAL snapshot for inputs, index writes and dirty acknowledgements.
+        // If another writer commits before our write transaction begins, the caller retries
+        // without advancing the cache or losing dirty IDs.
         try database.transaction(immediate: false) {
-            var chunks: [Chunk] = []
-            try database.forEachRow("""
-              SELECT s.id,s.started_ms,s.ended_ms,s.sha256,t.revision,t.text,t.utterances_json,t.status,v.status voice_status,v.intervals_json voice_intervals,
-              EXISTS(SELECT 1 FROM jobs j WHERE j.segment_id=s.id AND j.stage='transcribe' AND j.state IN ('pending','leased') AND j.input_revision=COALESCE(t.revision,0)) retry_pending
-              FROM segments s LEFT JOIN transcripts t ON t.segment_id=s.id
-              AND t.revision=(SELECT MAX(revision) FROM transcripts WHERE segment_id=s.id)
-              LEFT JOIN voice_matches v ON v.segment_id=s.id AND v.source_hash=s.sha256 AND v.profile_id=(SELECT value FROM meta WHERE key='voiceprint_profile')
-              WHERE s.state='sealed' ORDER BY s.started_ms,s.id
-              """) { row in
-                if let chunk = Chunk(row) { chunks.append(chunk) }
+            let version = try database.rows("SELECT version FROM conversation_input_version WHERE singleton=1").first?["version"]
+            let metadata = try database.rows("SELECT key,value FROM meta WHERE key IN ('voiceprint_profile','conversation_index_token')")
+            let profile = metadata.first { $0["key"] == "voiceprint_profile" }?["value"]
+            var token = metadata.first { $0["key"] == "conversation_index_token" }?["value"]
+            let dirty = try database.rows("SELECT segment_id FROM conversation_dirty_segments").compactMap { $0["segment_id"] }
+            let fullReload = force || lastVersion == nil || cachedProfile != profile || indexedToken != token
+                || (lastVersion != version && dirty.isEmpty)
+            guard fullReload || !dirty.isEmpty || (nextClose.map { now >= $0 } ?? false) else { return }
+
+            var entries = fullReload ? [:] : cachedChunks
+            for id in dirty { entries.removeValue(forKey: id) }
+            if fullReload || !dirty.isEmpty {
+                let selection = fullReload ? "" : " AND s.id IN (SELECT segment_id FROM conversation_dirty_segments)"
+                try database.forEachRow("""
+                  SELECT s.id,s.started_ms,s.ended_ms,s.sha256,t.revision,t.text,t.utterances_json,t.status,
+                         v.status voice_status,v.intervals_json voice_intervals,
+                         EXISTS(SELECT 1 FROM jobs j WHERE j.segment_id=s.id AND j.stage='transcribe'
+                             AND j.state IN ('pending','leased') AND j.input_revision=COALESCE(t.revision,0)) retry_pending
+                  FROM segments s LEFT JOIN transcripts t ON t.segment_id=s.id
+                  AND t.revision=(SELECT MAX(revision) FROM transcripts WHERE segment_id=s.id)
+                  LEFT JOIN voice_matches v ON v.segment_id=s.id AND v.source_hash=s.sha256 AND v.profile_id=?
+                  WHERE s.state='sealed'
+                  """ + selection, [profile]) { row in
+                    if let chunk = Chunk(row) { entries[chunk.id] = chunk }
+                }
             }
+            let chunks = entries.values.sorted { ($0.start, $0.id) < ($1.start, $1.id) }
+            let changedIDs = Set(dirty)
+            var nextDeadline: Int64?
             var groups = [[Chunk]]()
             var previousSpeechEnd = Int64.min
             var maximumEnds: [Int64] = []
@@ -44,7 +64,14 @@ public final class ConversationMemory: @unchecked Sendable {
                     previousSpeechEnd = speech.1
                 }
             }
-            let existing = try database.rows("SELECT id,input_digest,pending_count FROM conversations WHERE state <> 'superseded'")
+            let previousDirtyMembers = Set(try database.rows("""
+                SELECT DISTINCT m.conversation_id
+                FROM conversation_dirty_segments d JOIN conversation_segments m ON m.segment_id=d.segment_id
+                """).compactMap { $0["conversation_id"] })
+            let existing = try database.rows("""
+                SELECT id,input_digest,pending_count,started_ms,ended_ms,last_speech_ms,state
+                FROM conversations WHERE state <> 'superseded'
+                """)
             let byID = Dictionary(uniqueKeysWithValues: existing.compactMap { row in row["id"].map { ($0, row) } })
             var activeIDs = Set<String>()
             for group in groups {
@@ -68,17 +95,29 @@ public final class ConversationMemory: @unchecked Sendable {
                 if now < close { nextDeadline = min(nextDeadline ?? close, close) }
                 let id = "conversation-" + first.id
                 activeIDs.insert(id)
+                let old = byID[id]
+                let boundsChanged = old?["started_ms"] != String(start) || old?["ended_ms"] != String(end)
+                    || old?["last_speech_ms"] != String(speechEnd) || old?["state"] != state
+                    || old?["pending_count"] != String(pending)
+                guard fullReload || boundsChanged || previousDirtyMembers.contains(id)
+                    || members.contains(where: { changedIDs.contains($0.id) }) else { continue }
+
                 let input = [String(start),String(end),state] + members.map { [$0.id,$0.hash,String($0.revision)].joined(separator: ":") }
-                let hex = Array("0123456789abcdef".utf8)
+                let hex = Self.hex
                 let digest = String(decoding: SHA256.hash(data: Data(input.joined(separator: "\n").utf8))
                     .flatMap { [hex[Int($0 >> 4)], hex[Int($0 & 15)]] }, as: UTF8.self)
-                let old = byID[id]
-                guard old?["input_digest"] != digest || old?["pending_count"] != String(pending) else { continue }
+                let membershipChanged = old?["input_digest"] != digest || old?["pending_count"] != String(pending)
                 let text = members.filter { !$0.text.isEmpty }.map { chunk in
                     let elapsed = max(0, chunk.start-start)/1000
                     return "[\(elapsed/60):\(String(format: "%02lld",elapsed%60))] " + chunk.text
                 }.joined(separator: "\n")
                 let preview = group.prefix(3).map { $0.text.isEmpty ? "检测到本人人声，文字尚不可用":String($0.text.prefix(100)) }.joined(separator: " … ")
+                if !membershipChanged, let oldContent = try database.rows(
+                    "SELECT preview_text,transcript_text,last_speech_ms FROM conversations WHERE id=?", [id]
+                ).first, oldContent["preview_text"] == preview,
+                   oldContent["transcript_text"] == text, oldContent["last_speech_ms"] == String(speechEnd) {
+                    continue
+                }
                 var merged = [(Int64,Int64)]()
                 for member in members {
                     let lo = max(start,member.start), hi = min(end,member.end)
@@ -101,9 +140,23 @@ public final class ConversationMemory: @unchecked Sendable {
             for id in byID.keys where !activeIDs.contains(id) {
                 try database.execute("UPDATE conversations SET state='superseded',preview_text='',transcript_text='' WHERE id=?",[id])
             }
+            if !dirty.isEmpty {
+                try database.execute("DELETE FROM conversation_dirty_segments")
+                token = UUID().uuidString
+                try database.execute("""
+                    INSERT INTO meta VALUES ('conversation_index_token',?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """, [token])
+            }
+            applied = (entries, profile, token, version, nextDeadline)
         }
-        lastVersion = version
-        nextClose = nextDeadline
+        if let applied {
+            cachedChunks = applied.chunks
+            cachedProfile = applied.profile
+            indexedToken = applied.token
+            lastVersion = applied.version
+            nextClose = applied.deadline
+        }
     }
 
     private func firstIndex(count: Int, where predicate: (Int) -> Bool) -> Int {

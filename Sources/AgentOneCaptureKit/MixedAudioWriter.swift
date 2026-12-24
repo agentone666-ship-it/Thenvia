@@ -38,14 +38,36 @@ public final class MixedAudioWriter: @unchecked Sendable {
         guard !closed,decisionStatus?.preserveAllAudio==true else {return}
         let valid=decision.map {$0.confidence.isFinite && $0.confidence>=0.75 && $0.confidence<=1} ?? false
         let label = !evidence.inputsReady || !valid ? "unknown" : evidence.sustainedSound && decision?.choice=="record" ? "sound" : !evidence.sustainedSound && decision?.choice=="wait" ? "quiet":"uncertain"
-        let position=host+Double(cursor ?? 0)/Self.sampleRate
-        modelActivity=["label":label,"model":"laya-multilingual","confidence":valid ? decision!.confidence:0,"observed_at":ISO8601DateFormatter().string(from:wall.addingTimeInterval(position-host)),"scope":"last_activity_observation_not_segment_summary"]
-        if label==activityCandidate {activityVotes+=1} else {activityCandidate=label;activityVotes=1}
-        if valid,label != "unknown",activityVotes>=2,label != activityLabel {
-            if activityLabel != "unknown",position-(lastModelBoundary ?? host)>=15 {try writer.finish();lastModelBoundary=position}
-            activityLabel=label
+        try annotateActivity(label: label, detector: "laya-multilingual", confidence: valid ? decision?.confidence : nil)
+    }
+
+    /// Preserve mode can detect activity boundaries directly from the existing input meter.
+    func annotateSignal(_ evidence: CaptureStartEvidence) throws {
+        guard !closed, decisionStatus?.preserveAllAudio == true else { return }
+        let label = !evidence.inputsReady ? "unknown" : evidence.sustainedSound ? "sound"
+            : evidence.quietSeconds >= 3 ? "quiet" : "uncertain"
+        try annotateActivity(label: label, detector: "native_audio_activity", confidence: nil)
+    }
+
+    private func annotateActivity(label: String, detector: String, confidence: Double?) throws {
+        guard label != activityCandidate || activityVotes < 2 || modelActivity["model"] as? String != detector else { return }
+        let position = host + Double(cursor ?? 0) / Self.sampleRate
+        modelActivity = ["label": label, "model": detector,
+            "observed_at": ISO8601DateFormatter().string(from: wall.addingTimeInterval(position - host)),
+            "scope": "last_activity_observation_not_segment_summary"]
+        if let confidence { modelActivity["confidence"] = confidence }
+        if label == activityCandidate { activityVotes += 1 }
+        else { activityCandidate = label; activityVotes = 1 }
+        if (label == "sound" || label == "quiet"), activityVotes >= 2, label != activityLabel {
+            if activityLabel != "unknown", position - (lastModelBoundary ?? host) >= 15 {
+                try writer.finish()
+                lastModelBoundary = position
+            }
+            activityLabel = label
         }
-        decisionStatus?.update(saving:true,detail:label=="sound" ? "持续保全中 · Laya 标记有声活动":label=="quiet" ? "持续保全中 · Laya 标记安静片段":"持续保全中 · 模型标记待确认")
+        let detail = label == "sound" ? "持续保全中 · 有声活动"
+            : label == "quiet" ? "持续保全中 · 安静片段" : "持续保全中 · 活动待确认"
+        decisionStatus?.update(saving: true, detail: detail)
     }
     private var lateFrames: [String:Int64] = [:]
     private var missingStarts: [String:Int64] = [:]

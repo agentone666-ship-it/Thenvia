@@ -43,6 +43,39 @@ struct ConversationMemoryTests {
         #expect(try background.recent().isEmpty)
     }
 
+    @Test func dirtyIndexMatchesFullRebuildAfterMergeSplitAndOtherIndexer() throws {
+        let fixture = try DiscussionFixture()
+        try fixture.add("first", second: 0)
+        try fixture.add("bridge", second: 180, text: "")
+        try fixture.add("later", second: 360)
+        try fixture.add("unrelated", second: 1200)
+        let peer = ConversationMemory(database: try MemoryDatabase(root: fixture.root))
+        let now = fixture.base + 1_800_000
+        try fixture.store.refresh(now: now)
+        try peer.refresh(now: now)
+        #expect(try fixture.store.recent().count == 3)
+        let unaffected = try fixture.store.recent().first
+
+        try fixture.transcript("bridge", text: "重新转写发现这是同一个讨论", revision: 2)
+        try fixture.store.refresh(now: now + 1)
+        #expect(try fixture.store.recent().count == 2)
+        #expect(try fixture.store.recent().first == unaffected)
+        #expect(try fixture.db.rows("SELECT * FROM conversation_dirty_segments").isEmpty)
+
+        // This indexer missed the merge because the other one consumed its dirty IDs.
+        try fixture.db.execute("UPDATE transcripts SET text='已有的第二段讨论更新' WHERE segment_id='later'")
+        try peer.refresh(now: now + 2)
+        #expect(try peer.recent().contains { $0["transcript_text"]?.contains("已有的第二段讨论更新") == true })
+
+        try fixture.db.execute("UPDATE segments SET state='deleted' WHERE id='bridge'")
+        try peer.refresh(now: now + 3)
+        let incremental = try peer.recent()
+        #expect(incremental.count == 3)
+        #expect(incremental.first == unaffected)
+        try fixture.store.refresh(now: now + 3, force: true)
+        #expect(try fixture.store.recent() == incremental)
+    }
+
     @Test func searchMatchesChineseAcrossASRWordSpaces() throws {
         let f=try DiscussionFixture();try f.add("spaced",second:0,text:"每个人 都有 自己的 数字 员工")
         try f.store.refresh(now:f.base+500_000,force:true)
