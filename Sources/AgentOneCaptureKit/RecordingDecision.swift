@@ -16,7 +16,7 @@ public final class RecordingDecisionStatus: @unchecked Sendable {
     public let preserveAllAudio:Bool
     public init(manual:Bool=false,preserveAllAudio:Bool=false) {
         self.manual=manual;self.preserveAllAudio=preserveAllAudio;saving=manual || preserveAllAudio
-        if preserveAllAudio {detail="持续保全中 · 模型只做标记"} else if manual {detail="手动持续录音"}
+        if preserveAllAudio {detail="持续保全中 · 等待声音活动"} else if manual {detail="手动持续录音"}
     }
     public var snapshot: (saving:Bool,detail:String) {lock.lock();defer{lock.unlock()};return(saving,detail)}
     func update(saving:Bool,detail:String) {lock.lock();defer{lock.unlock()};self.saving=saving;self.detail=detail}

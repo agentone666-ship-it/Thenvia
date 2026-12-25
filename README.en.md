@@ -45,7 +45,7 @@ cd Thenvia
 swift run AgentOne
 ```
 
-1. Grant system-audio and microphone permissions, then check input status in the notch panel. Version 0.2.9 preserves mixed audio continuously by default; Laya annotates and splits it without gating preservation. Smart triggering remains optional and may miss conversations.
+1. Grant system-audio and microphone permissions, then check input status in the notch panel. The default mode preserves mixed audio continuously and splits it based on on-device sound activity. After at least one minute with recording paused, Laya can fill in up to three labels per batch, with at least three minutes between batches. Smart triggering remains optional and may miss conversations.
 2. Enable on-device transcription in Settings and record a short permitted test statement.
 3. Wait for the segment to seal and transcription to finish. Search a phrase in Recall, play the source, and confirm it matches.
 

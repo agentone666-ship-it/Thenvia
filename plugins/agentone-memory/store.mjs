@@ -32,10 +32,12 @@ export class MemoryStore {
     try { assert(!lstatSync(database).isSymbolicLink(), 'Database must not be a symlink'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     this.db = new DatabaseSync(database);
     chmodSync(database, 0o600);
-    this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+    const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+    this.db.exec(schema);
     if(this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value==='1') {
       try {this.db.exec(readFileSync(new URL('./migrate-v2.sql',import.meta.url),'utf8'));}
       catch(error){try{this.db.exec('ROLLBACK')}catch{}try{this.db.exec('PRAGMA foreign_keys=ON')}catch{}throw error;}
+      this.db.exec(schema); // The v1 migration replaces the segments table and its triggers.
       assert(this.db.prepare('PRAGMA foreign_key_check').all().length===0,'Memory migration broke source relations');
     }
     assert(this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value === '2', 'Unsupported Memory schema');
