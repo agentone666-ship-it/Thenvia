@@ -42,8 +42,7 @@ struct PreservationTests {
             try mixer.applyDecision(nil,quietSeconds:100,inputsReady:false,soundConfirmed:false)
             let sound=second<16
             let evidence=CaptureStartEvidence(inputsReady:true,sustainedSound:sound,quietSeconds:sound ? 0:20,activeFraction:sound ? 1:0,readySources:["microphone"])
-            let decision=RecordingDecision(choice:sound ? "record":"wait",confidence:0.9)
-            if second%2==0 {try mixer.annotateActivity(decision,evidence:evidence)}
+            if second%2==0 {try mixer.annotateSignal(evidence)}
             #expect(status.snapshot.saving)
         }
         // Invalid model output is never allowed to corrupt JSON or stop the file writer.
@@ -51,6 +50,7 @@ struct PreservationTests {
         try mixer.finish()
         let rows=try db.rows("SELECT * FROM segments ORDER BY started_ms")
         #expect(rows.count>=2)
+        #expect(rows.first?["context_json"]?.contains("native_audio_activity") == true)
         var total=0.0,previousEnd:Double?
         for row in rows {
             let start=Double(row["started_ms"]!)!,end=Double(row["ended_ms"]!)!
@@ -75,6 +75,30 @@ struct PreservationTests {
         try db.execute("INSERT INTO jobs (id,segment_id,stage,source_hash,input_revision,state,created_ms,updated_ms) VALUES ('analysis','sample','analyze','fixture-hash',1,'pending',1,1)")
         return(db,root)
     }
+    @Test func activeCaptureDefersPreviewAndIdleBatchStopsAfterThreeLabels() async throws {
+        let (db, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 2...4 {
+            let id = "sample-\(i)"
+            try db.execute("""
+                INSERT INTO segments SELECT ?,session_id,source,started_ms+?,ended_ms+?,time_zone,
+                    first_pts,host_anchor,clock_mapping,sample_rate,channels,relative_path,sha256,
+                    state,place,context_json,created_ms FROM segments WHERE id='sample'
+                """, [id, String(i), String(i)])
+            try db.execute("INSERT INTO transcripts VALUES (?,1,'讨论产品需求','[]','succeeded','fixture',1)", [id])
+        }
+        let labeler = LocalTopicLabeler(database: db)
+        await labeler.runNext(mayClassify: { false }) { _ in
+            Issue.record("Active capture should keep historical labels queued")
+            return nil
+        }
+        #expect(try db.rows("SELECT key FROM meta WHERE key LIKE 'local_label:%'").isEmpty)
+        for _ in 0..<4 {
+            await labeler.runNext { _ in RecordingDecision(choice: "work", confidence: 0.9) }
+        }
+        #expect(try db.rows("SELECT key FROM meta WHERE key LIKE 'local_label:%'").count == 3)
+    }
+
     @Test func previewCategoryDoesNotCompleteHostAnalysisAndDeletionRemovesIt() async throws {
         let (db,root)=try fixture();defer{try? FileManager.default.removeItem(at:root)}
         let labeler=LocalTopicLabeler(database:db)

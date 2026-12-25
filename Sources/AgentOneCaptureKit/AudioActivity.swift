@@ -7,21 +7,25 @@ public struct AudioActivityReading: Sendable {
     public static func measure(_ buffer: AVAudioPCMBuffer) -> AudioActivityReading? {
         let frames = Int(buffer.frameLength), channels = Int(buffer.format.channelCount)
         guard frames > 0, channels > 0 else { return nil }
+        let interleaved = buffer.format.isInterleaved
+        let format = buffer.format.commonFormat
+        let buffers = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
         var sum = 0.0
         for channel in 0..<channels {
+            let lane = interleaved ? 0 : channel
+            guard lane < buffers.count, let data = buffers[lane].mData else { return nil }
             for frame in 0..<frames {
-                let lane = buffer.format.isInterleaved ? 0 : channel
-                let index = buffer.format.isInterleaved ? frame * channels + channel : frame
+                let index = interleaved ? frame * channels + channel : frame
                 let value: Double
-                switch buffer.format.commonFormat {
+                switch format {
                 case .pcmFormatFloat32:
-                    guard let data = buffer.floatChannelData else { return nil }; value = Double(data[lane][index])
+                    value = Double(data.assumingMemoryBound(to: Float.self)[index])
                 case .pcmFormatFloat64:
-                    guard let data = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)[lane].mData else { return nil }; value = data.assumingMemoryBound(to: Double.self)[index]
+                    value = data.assumingMemoryBound(to: Double.self)[index]
                 case .pcmFormatInt16:
-                    guard let data = buffer.int16ChannelData else { return nil }; value = Double(data[lane][index]) / 32768
+                    value = Double(data.assumingMemoryBound(to: Int16.self)[index]) / 32768
                 case .pcmFormatInt32:
-                    guard let data = buffer.int32ChannelData else { return nil }; value = Double(data[lane][index]) / 2147483648
+                    value = Double(data.assumingMemoryBound(to: Int32.self)[index]) / 2147483648
                 default: return nil
                 }
                 guard value.isFinite else { return nil }

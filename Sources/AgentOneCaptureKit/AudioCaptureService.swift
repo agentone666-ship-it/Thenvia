@@ -282,6 +282,14 @@ private final class AudioStreamSink: NSObject, SCStreamOutput, SCStreamDelegate,
     public func heartbeat() throws {
         guard isRecording else { return }
         if systemRecovery==nil,Date().timeIntervalSince1970*1000-recordingStartedMS>10_000,!activity.hasSamples(source:"system_audio",maxAge:6) {requestSystemReconnect()}
+        if preserveAllAudio, let sink {
+            let evidence = activity.startEvidence()
+            sink.queue.async {
+                guard !sink.failed else { return }
+                do { try sink.mixed.annotateSignal(evidence) }
+                catch { sink.onFailure("录音分段失败：" + error.localizedDescription) }
+            }
+        }
         let state=decisionStatus.snapshot
         try database.setCaptureState(state.saving ? "recording" : "listening", detail: state.detail+(microphoneWarning.isEmpty ? "":" · "+microphoneWarning))
     }
